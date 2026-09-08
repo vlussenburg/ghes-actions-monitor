@@ -27,12 +27,15 @@ type fakeGitHubClient struct {
 	groupRunnersErr  map[int64]error
 	getRun           map[int64]*github.WorkflowRun // keyed by run ID
 	getRunErr        map[int64]error
+	runJobs          map[int64][]*github.WorkflowJob // keyed by run ID
+	runJobsErr       map[int64]error
 	listReposCalls   int
 	listRunsCalls    int
 	listRecentCalls  int
 	listGroupsCalls  int
 	listRunnersCalls int
 	getRunCalls      []int64
+	runJobsCalls     []int64
 }
 
 func (f *fakeGitHubClient) ListRepos(ctx context.Context, org string) ([]string, error) {
@@ -83,6 +86,16 @@ func (f *fakeGitHubClient) GetWorkflowRun(ctx context.Context, owner, repo strin
 		return nil, err
 	}
 	return f.getRun[runID], nil
+}
+
+func (f *fakeGitHubClient) ListWorkflowRunJobs(ctx context.Context, owner, repo string, runID int64) ([]*github.WorkflowJob, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.runJobsCalls = append(f.runJobsCalls, runID)
+	if err, ok := f.runJobsErr[runID]; ok {
+		return nil, err
+	}
+	return f.runJobs[runID], nil
 }
 
 func (f *fakeGitHubClient) ListRunnerGroupRunners(ctx context.Context, org string, groupID int64) ([]*github.Runner, error) {
@@ -683,6 +696,35 @@ func TestPollStaleRuns_ReconcilesCompletedRun(t *testing.T) {
 	}
 	if !got.UpdatedAt.Equal(fixedTime) {
 		t.Errorf("expected fallback time used, got %v", got.UpdatedAt)
+	}
+}
+
+func TestPollStaleRuns_ReconcilesRunFromTerminalJobs(t *testing.T) {
+	fixedTime := time.Date(2024, 1, 1, 12, 0, 0, 0, time.UTC)
+	client := &fakeGitHubClient{
+		getRun: map[int64]*github.WorkflowRun{
+			42: {ID: github.Int64(42), Name: strPtr("CI"), Status: strPtr("in_progress")},
+		},
+		runJobs: map[int64][]*github.WorkflowJob{
+			42: {{Status: strPtr("completed"), Conclusion: strPtr("failure")}},
+		},
+	}
+	st := &fakeStore{zombieRuns: []store.WorkflowRun{
+		{RunID: 42, Repo: "acme/widgets", Name: "CI", Status: "in_progress"},
+	}}
+	p := &Poller{Client: client, Store: st, Org: "acme", Now: func() time.Time { return fixedTime }}
+
+	p.pollStaleRuns(context.Background())
+
+	if len(client.runJobsCalls) != 1 || client.runJobsCalls[0] != 42 {
+		t.Fatalf("expected workflow jobs lookup for run 42, got %v", client.runJobsCalls)
+	}
+	if len(st.runs) != 1 {
+		t.Fatalf("expected 1 reconciled run, got %d", len(st.runs))
+	}
+	got := st.runs[0]
+	if got.Status != "completed" || got.Conclusion != "failure" {
+		t.Errorf("expected terminal failure from completed job, got %+v", got)
 	}
 }
 

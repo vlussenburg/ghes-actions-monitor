@@ -172,6 +172,25 @@ func (a *GHClientAdapter) GetWorkflowRun(ctx context.Context, owner, repo string
 	return run, nil
 }
 
+// ListWorkflowRunJobs returns every job for a workflow run, paginating because
+// a run can contain more than one page of jobs.
+func (a *GHClientAdapter) ListWorkflowRunJobs(ctx context.Context, owner, repo string, runID int64) ([]*github.WorkflowJob, error) {
+	var all []*github.WorkflowJob
+	opts := &github.ListWorkflowJobsOptions{ListOptions: github.ListOptions{PerPage: 100}}
+	for {
+		jobs, resp, err := a.Client.Actions.ListWorkflowJobs(ctx, owner, repo, runID, opts)
+		if err != nil {
+			return nil, fmt.Errorf("list jobs for workflow run %d in %s/%s: %w", runID, owner, repo, err)
+		}
+		all = append(all, jobs.Jobs...)
+		if resp.NextPage == 0 {
+			break
+		}
+		opts.Page = resp.NextPage
+	}
+	return all, nil
+}
+
 // ListRunnerGroups returns every runner group configured for the org.
 func (a *GHClientAdapter) ListRunnerGroups(ctx context.Context, org string) ([]*github.RunnerGroup, error) {
 	groups, _, err := a.Client.Actions.ListOrganizationRunnerGroups(ctx, org, &github.ListOrgRunnerGroupOptions{

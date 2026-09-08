@@ -142,6 +142,30 @@ func TestGHClientAdapter_ListActiveWorkflowRuns_Error(t *testing.T) {
 	}
 }
 
+func TestGHClientAdapter_ListWorkflowRunJobs_Paginates(t *testing.T) {
+	adapter, srv := newTestAdapter(t, func(w http.ResponseWriter, r *http.Request) {
+		if !strings.Contains(r.URL.Path, "/actions/runs/42/jobs") {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		if r.URL.Query().Get("page") == "" || r.URL.Query().Get("page") == "1" {
+			w.Header().Set("Link", `</repos/acme/widgets/actions/runs/42/jobs?page=2>; rel="next"`)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"jobs": []map[string]any{{"status": "completed", "conclusion": "failure"}},
+		})
+	})
+	defer srv.Close()
+
+	jobs, err := adapter.ListWorkflowRunJobs(t.Context(), "acme", "widgets", 42)
+	if err != nil {
+		t.Fatalf("ListWorkflowRunJobs: %v", err)
+	}
+	if len(jobs) != 2 {
+		t.Fatalf("expected 2 paginated jobs, got %d", len(jobs))
+	}
+}
+
 func TestGHClientAdapter_ListRecentWorkflowRuns(t *testing.T) {
 	var gotCreated string
 	adapter, srv := newTestAdapter(t, func(w http.ResponseWriter, r *http.Request) {

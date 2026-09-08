@@ -57,6 +57,10 @@ type GitHubClient interface {
 	// age or which repo it belongs to. Returns (nil, nil) if GitHub no
 	// longer has the run (e.g. deleted), which is a valid terminal state.
 	GetWorkflowRun(ctx context.Context, owner, repo string, runID int64) (*github.WorkflowRun, error)
+	// ListWorkflowRunJobs fetches all jobs for a run. It is used to recover
+	// workflow runs whose run-level status is stale even though every job has
+	// reached a terminal state.
+	ListWorkflowRunJobs(ctx context.Context, owner, repo string, runID int64) ([]*github.WorkflowJob, error)
 }
 
 // RateLimiter reports whether the shared GitHub API budget is currently
@@ -384,10 +388,45 @@ func (p *Poller) pollStaleRuns(ctx context.Context) {
 			}
 			continue
 		}
+		if run.GetStatus() == "in_progress" || run.GetStatus() == "queued" {
+			jobs, err := p.Client.ListWorkflowRunJobs(ctx, owner, repo, r.RunID)
+			if err != nil {
+				p.logger().Error("poll: failed to reconcile stale run jobs", "repo", r.Repo, "run_id", r.RunID, "error", err)
+				continue
+			}
+			if status, conclusion, ok := terminalJobState(jobs); ok {
+				run.Status = github.String(status)
+				run.Conclusion = github.String(conclusion)
+			}
+		}
 		if err := p.Store.UpsertWorkflowRun(ctx, toStoreRun(owner, repo, run, p.now())); err != nil {
 			p.logger().Error("poll: failed to store reconciled stale run", "repo", r.Repo, "run_id", r.RunID, "error", err)
 		}
 	}
+}
+
+// terminalJobState derives a terminal workflow state when GitHub's run-level
+// status is stale but all jobs have already finished. This handles orphaned
+// runs where the last job failed yet the workflow run remains in_progress.
+func terminalJobState(jobs []*github.WorkflowJob) (status, conclusion string, ok bool) {
+	if len(jobs) == 0 {
+		return "", "", false
+	}
+	conclusion = "success"
+	for _, job := range jobs {
+		if job.GetStatus() != "completed" {
+			return "", "", false
+		}
+		switch job.GetConclusion() {
+		case "failure", "timed_out", "action_required":
+			conclusion = "failure"
+		case "cancelled":
+			if conclusion == "success" {
+				conclusion = "cancelled"
+			}
+		}
+	}
+	return "completed", conclusion, true
 }
 
 // toStoreRun maps a go-github WorkflowRun to the store's representation.
